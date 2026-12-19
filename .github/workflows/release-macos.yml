@@ -1,12 +1,9 @@
 name: macOS release build
 
-# Adds a macOS artifact to the SAME GitHub Release as the existing Windows
-# release, without touching how the Windows release itself is produced.
-#
-# This workflow does NOT build or publish anything for Windows. It only
-# builds the macOS .dmg from the exact tagged commit and attaches it to the
-# release for that tag.
 on:
+  push:
+    branches: [master]
+    paths: [package.json, .github/workflows/release-macos.yml]
   release:
     types: [published]
   workflow_dispatch:
@@ -16,34 +13,76 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare package versions across the push
+        id: bump
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          previous=$(git show "$BEFORE:package.json" | jq -er .version)
+          version=$(jq -er .version package.json)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || ! dpkg --compare-versions "$version" gt "$previous"; then
+            echo "Skipping $previous -> $version"
+            exit 0
+          fi
+          jq -e --arg v "$version" '.version == $v and .packages[""].version == $v' package-lock.json
+          tag="v$version"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            test "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA"
+            echo "Tag $tag already exists at this commit"
+            exit 0
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build-macos:
+    needs: version
+    if: github.event_name != 'push' || needs.version.outputs.tag != ''
+    permissions:
+      contents: write
     # Must run on a real macOS runner: the .dmg, code-signing tooling
     # (lipo/codesign/spctl) and native module rebuilds are all macOS-only.
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Resolve tag
         id: tag
+        env:
+          TAG: ${{ needs.version.outputs.tag || github.event.release.tag_name || inputs.tag }}
         run: |
-          TAG="${{ github.event.release.tag_name || inputs.tag }}"
-          if [ -z "$TAG" ]; then
-            echo "No tag resolved from event." >&2
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag." >&2
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
-          ref: ${{ steps.tag.outputs.tag }}
+          ref: ${{ needs.version.outputs.tag && github.sha || steps.tag.outputs.tag }}
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Record commit SHA
         id: sha
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
 
@@ -140,7 +179,17 @@ jobs:
             echo "- Notarized: no"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Attach macOS artifact to the existing release (adds to it, never replaces Windows assets)
+      - name: Publish the verified DMG with the new release
+        if: needs.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "My Star Atlas ${TAG#v}" \
+            --notes "$(git log -1 --format=%s)" "${{ steps.artifact.outputs.dmg_path }}"
+
+      - name: Attach the DMG to an existing release
+        if: needs.version.outputs.tag == ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
