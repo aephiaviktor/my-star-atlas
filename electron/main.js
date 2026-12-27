@@ -29,6 +29,8 @@ const { assertTrustedSender, validateIpcPayload } = require('./ipc-security');
 const { writeJsonAtomic } = require('./atomic-json');
 const { createEarningsErrorDiagnostic } = require('./earnings-error-diagnostic');
 const { createSecureSettingsStore } = require('./secure-settings');
+const { createRouter, validateEndpoint } = require('./ordered-rpc');
+const localRpc = createRouter();
 const { createRpcFetcher } = require('./rpc-resilience');
 const { calculateUpgradingSelectionUtilization, recoverSelectionComponentPrices } = require('./upgrading-selection-utilization');
 const { calculateManagementImpact } = require('./upgrading-management-impact');
@@ -253,10 +255,12 @@ const defaultSettings = Object.freeze({
   influxOptimizationBucket: 'optimization',
   useRpcLimiter: false,
   rpcUrl: '',
+  rpcFallback1: '',
+  rpcFallback2: '',
   rpcRequestsPerSecond: '5',
 });
 
-const SECRET_SETTING_KEYS = Object.freeze(['aephiaApiKey', 'influxAuthToken', 'rpcUrl']);
+const SECRET_SETTING_KEYS = Object.freeze(['aephiaApiKey', 'influxAuthToken', 'rpcUrl', 'rpcFallback1', 'rpcFallback2']);
 let secureSettingsStore = null;
 let mainWindow = null;
 const influxOrgIdCache = new Map();
@@ -592,6 +596,8 @@ function normalizeSettings(payload = {}) {
     influxOptimizationBucket: String(payload.influxOptimizationBucket ?? 'optimization').trim() || 'optimization',
     useRpcLimiter: Boolean(payload.useRpcLimiter),
     rpcUrl: String(payload.rpcUrl ?? ''),
+    rpcFallback1: String(payload.rpcFallback1 ?? ''),
+    rpcFallback2: String(payload.rpcFallback2 ?? ''),
     rpcRequestsPerSecond: String(payload.rpcRequestsPerSecond ?? defaultSettings.rpcRequestsPerSecond),
   };
 }
@@ -634,9 +640,13 @@ async function readSettings() {
 async function writeSettings(payload) {
   const current = await readSettings();
   const incoming = normalizeSettings({ ...current, ...payload });
-  await getSecureSettingsStore().update(Object.fromEntries(
-    SECRET_SETTING_KEYS.map((key) => [key, payload?.[key] ?? ''])
-  ));
+  const patch = Object.fromEntries(SECRET_SETTING_KEYS.map((key) => [key, payload?.[key] ?? '']));
+  for (const key of ['rpcUrl', 'rpcFallback1', 'rpcFallback2']) {
+    if (patch[key]) patch[key] = validateEndpoint(patch[key]);
+    if (key !== 'rpcUrl' && payload?.[key + 'Clear'] === true) patch[key] = null;
+  }
+  await getSecureSettingsStore().update(patch);
+  if (['rpcUrl', 'rpcFallback1', 'rpcFallback2'].some(key => patch[key] || patch[key] === null)) localRpc.reset();
   const publicSettings = { ...incoming };
   for (const key of SECRET_SETTING_KEYS) delete publicSettings[key];
   await writeJsonAtomic(settingsPath(), publicSettings);
@@ -6613,10 +6623,15 @@ function createSolanaConnection(settings, { instrumentation } = {}) {
       },
     }),
   });
-  const primary = new Connection(
-    routes.primaryUrl,
-    createConnectionConfig(routes.primaryProvider, false),
-  );
+  const primaryConfig = createConnectionConfig(routes.primaryProvider, false);
+  if (!settings?.useRpcLimiter && (settings?.rpcFallback1 || settings?.rpcFallback2)) {
+    const urls = [routes.primaryUrl, settings.rpcFallback1, settings.rpcFallback2];
+    const transports = [primaryConfig.fetch, createConnectionConfig('fallback', true).fetch,
+      createConnectionConfig('fallback2', true).fetch];
+    primaryConfig.fetch = (_url, init) => localRpc.request(urls, init,
+      (url, options, index) => transports[index](url, options));
+  }
+  const primary = new Connection(routes.primaryUrl, primaryConfig);
   const fallbackUrl = routes.fallbackUrl;
   if (!fallbackUrl || fallbackUrl === routes.primaryUrl) return telemetryConnectionWrapper(primary);
 
@@ -6675,7 +6690,12 @@ async function getProgramAccountsV2(rpcUrl, programId, config, options = {}) {
       }
       if (settings?.useRpcLimiter) recordTelemetryCounter('limiterAdmissions');
       recordTelemetryCounter('paginationPages');
-      return fetchWithRpcBackoff(
+      const direct = !settings?.useRpcLimiter && (settings?.rpcFallback1 || settings?.rpcFallback2);
+      const requestPage = direct ? createRpcFetcher({
+        fetchImpl: (_url, init) => localRpc.request([rpcUrl, settings.rpcFallback1, settings.rpcFallback2], init,
+          (url, options, index) => createTelemetryFetch(fetch, { providerRole: 'direct', fallback: index > 0 })(url, options)),
+      }) : fetchWithRpcBackoff;
+      return requestPage(
       rpcUrl,
       {
         method: 'POST',
@@ -6694,11 +6714,11 @@ async function getProgramAccountsV2(rpcUrl, programId, config, options = {}) {
             },
           ],
         }),
-        signal: AbortSignal.timeout(30000),
+        signal: direct ? undefined : AbortSignal.timeout(30000),
       },
       {
         logLabel: 'getProgramAccountsV2',
-        ...rawAttemptHooks({ providerRole: settings?.useRpcLimiter ? (options.providerRole || 'unknown') : 'direct' }),
+        ...(direct ? {} : rawAttemptHooks({ providerRole: settings?.useRpcLimiter ? (options.providerRole || 'unknown') : 'direct' })),
       }
       );
     });
@@ -9573,6 +9593,7 @@ handleTrustedIpc('updates:download-and-restart', () => (
 ));
 handleTrustedIpc('settings:get', async () => redactSettings(await readSettings()));
 handleTrustedIpc('settings:save', async (_event, payload) => redactSettings(await writeSettings(payload)));
+handleTrustedIpc('rpc:local-status', () => localRpc.status());
 handleTrustedIpc('rpc-limiter:get-status', () => getRpcLimiterStatus());
 handleTrustedIpc('rpc-limiter:send-settings', async (_event, payload) => sendSettingsToRpcLimiter(payload));
 

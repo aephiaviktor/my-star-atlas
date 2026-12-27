@@ -7,7 +7,7 @@ test('sensitive settings stay in OS safe storage and are redacted from renderer 
   const main = await fs.readFile(path.join(__dirname, '..', 'electron', 'main.js'), 'utf8');
   const renderer = await fs.readFile(path.join(__dirname, '..', 'electron', 'renderer.js'), 'utf8');
   assert.match(main, /safeStorage\.isEncryptionAvailable\(\)/);
-  assert.match(main, /SECRET_SETTING_KEYS = Object\.freeze\(\['aephiaApiKey', 'influxAuthToken', 'rpcUrl'\]\)/);
+  assert.match(main, /SECRET_SETTING_KEYS = Object\.freeze\(\['aephiaApiKey', 'influxAuthToken', 'rpcUrl', 'rpcFallback1', 'rpcFallback2'\]\)/);
   assert.match(main, /redacted\[key\] = ''/);
   assert.match(main, /delete storedSettings\[key\]/);
   assert.match(renderer, /Stored securely — enter a new value to replace/);

@@ -1559,11 +1559,31 @@ function resetFactionFilterState() {
 function openSettings() {
   form.classList.add('sensitive-hidden');
   toggleSensitiveButton.textContent = 'Show RPC URL';
-  void refreshRpcLimiterStatus();
+  if (form.elements.useRpcLimiter.checked) void refreshRpcLimiterStatus();
+  void refreshDirectRoute();
   settingsOverlay.classList.remove('hidden');
   settingsOverlay.setAttribute('aria-hidden', 'false');
   closeSettingsButton.focus();
 }
+
+async function refreshDirectRoute() {
+  const field = document.getElementById('local-rpc-status');
+  if (form.elements.useRpcLimiter.checked) {
+    field.textContent = 'Shared mode enabled. Direct URLs are inactive.';
+    return;
+  }
+  try {
+    const { active, lastSwitch } = await api.getLocalRpcStatus();
+    field.textContent = lastSwitch
+      ? [active || 'Unavailable', lastSwitch.reason, new Date(lastSwitch.at).toLocaleString()].join(' · ')
+      : 'Direct RPC · Main';
+  } catch { field.textContent = 'RPC status unavailable'; }
+}
+setInterval(() => { if (!settingsOverlay.classList.contains('hidden')) void refreshDirectRoute(); }, 5000);
+form.elements.useRpcLimiter.addEventListener('change', () => {
+  void refreshDirectRoute();
+  if (form.elements.useRpcLimiter.checked) void refreshRpcLimiterStatus();
+});
 
 function renderRpcLimiterStatus(status) {
   rpcLimiterMainUrl.value = status?.providers?.main?.url || '';
@@ -1844,6 +1864,10 @@ function getFormPayload() {
     influxOptimizationBucket: String(data.get('influxOptimizationBucket') || 'optimization'),
     useRpcLimiter: Boolean(data.get('useRpcLimiter')),
     rpcUrl: String(data.get('rpcUrl') || ''),
+    rpcFallback1: String(data.get('rpcFallback1') || ''),
+    rpcFallback2: String(data.get('rpcFallback2') || ''),
+    rpcFallback1Clear: Boolean(data.get('rpcFallback1Clear')),
+    rpcFallback2Clear: Boolean(data.get('rpcFallback2Clear')),
     rpcRequestsPerSecond: String(data.get('rpcRequestsPerSecond') || ''),
     providerRole: data.get('providerRole') ? 'fallback' : 'main',
   };
@@ -1866,10 +1890,15 @@ function setFormValues(settings) {
       field.value = value ?? '';
     }
   }
+  for (const key of ['rpcFallback1Clear', 'rpcFallback2Clear']) {
+    if (form.elements[key]) form.elements[key].checked = false;
+  }
   const secureLabels = {
     aephiaApiKey: 'Aephia API key',
     influxAuthToken: 'Influx auth token',
     rpcUrl: 'RPC URL',
+    rpcFallback1: 'optional fallback URL',
+    rpcFallback2: 'optional fallback URL',
   };
   for (const [key, label] of Object.entries(secureLabels)) {
     const field = form.elements[key];
@@ -10865,11 +10894,13 @@ sendRpcLimiterButton.addEventListener('click', async () => {
   saveStatus.textContent = 'Sending RPC limiter settings...';
   try {
     const payload = getFormPayload();
+    payload.rpcUrl = form.elements.sharedReplacement.value;
     const status = await api.sendSettingsToRpcLimiter({
       rpcUrl: payload.rpcUrl,
       rpcRequestsPerSecond: payload.rpcRequestsPerSecond,
       providerRole: payload.providerRole,
     });
+    form.elements.sharedReplacement.value = '';
     renderRpcLimiterStatus(status);
     const rpcLimiterSlot = payload.providerRole === 'fallback' ? 'Fallback' : 'Main';
     const rpcLimiterAction = String(payload.rpcUrl || '').trim() ? 'updated' : 'cleared';
@@ -10889,7 +10920,9 @@ function classifySettingsImpact(previous, submitted, saved) {
   const influxBucketChanged = previous?.influxBucket !== saved?.influxBucket;
   const optimizationBucketChanged = previous?.influxOptimizationBucket !== saved?.influxOptimizationBucket;
   const aephiaSourceChanged = secretReplacement('aephiaApiKey');
-  const rpcSourceChanged = previous?.useRpcLimiter !== saved?.useRpcLimiter || secretReplacement('rpcUrl');
+  const rpcSourceChanged = previous?.useRpcLimiter !== saved?.useRpcLimiter || secretReplacement('rpcUrl')
+    || secretReplacement('rpcFallback1') || secretReplacement('rpcFallback2')
+    || Boolean(submitted?.rpcFallback1Clear || submitted?.rpcFallback2Clear);
   const influxSourceChanged = influxConnectionChanged || influxBucketChanged;
   const earningsSourceChanged = aephiaSourceChanged || rpcSourceChanged;
   const dataChanged = factionChanged || profileChanged || influxSourceChanged || optimizationBucketChanged || earningsSourceChanged;

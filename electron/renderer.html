@@ -1693,7 +1693,20 @@
           </section>
 
           <section class="settings-section">
-            <h3>RPC Limiter</h3>
+            <h3>Solana RPC</h3>
+            <label>Main RPC URL
+              <input name="rpcUrl" type="password" autocomplete="new-password" spellcheck="false" />
+            </label>
+            <label>Fallback 1
+              <input name="rpcFallback1" type="password" autocomplete="new-password" spellcheck="false" />
+            </label>
+            <label class="switch-row"><input type="checkbox" name="rpcFallback1Clear" /> Remove Fallback 1 on save</label>
+            <label>Fallback 2
+              <input name="rpcFallback2" type="password" autocomplete="new-password" spellcheck="false" />
+            </label>
+            <label class="switch-row"><input type="checkbox" name="rpcFallback2Clear" /> Remove Fallback 2 on save</label>
+            <small id="local-rpc-status">Direct RPC · Awaiting first request</small>
+            <h3>Optional shared RPC Limiter</h3>
             <label class="switch-row">
               <input name="useRpcLimiter" type="checkbox" />
               <span>Use RPC limiter</span>
@@ -1712,8 +1725,8 @@
               <span id="rpc-limiter-updated"></span>
             </div>
             <label>
-              Replacement RPC URL
-              <input name="rpcUrl" type="password" autocomplete="new-password" spellcheck="false" />
+              Replacement shared RPC URL
+              <input name="sharedReplacement" type="password" autocomplete="new-password" spellcheck="false" />
               <small>Leave the URL empty to clear the selected Main or Fallback slot.</small>
             </label>
             <label class="switch-row">

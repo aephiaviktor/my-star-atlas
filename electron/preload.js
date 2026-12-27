@@ -145,6 +145,7 @@ contextBridge.exposeInMainWorld('myStarAtlas', {
   downloadUpdateAndRestart: () => ipcRenderer.invoke('updates:download-and-restart'),
   getSettings: () => ipcRenderer.invoke('settings:get'),
   saveSettings: (payload) => ipcRenderer.invoke('settings:save', payload),
+  getLocalRpcStatus: () => ipcRenderer.invoke('rpc:local-status'),
   getRpcLimiterStatus: () => ipcRenderer.invoke('rpc-limiter:get-status'),
   sendSettingsToRpcLimiter: (payload) => ipcRenderer.invoke('rpc-limiter:send-settings', payload),
   getFleets: (payload) => ipcRenderer.invoke('fleet:list', payload),

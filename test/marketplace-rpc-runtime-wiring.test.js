@@ -42,6 +42,7 @@ function createHarness({ status, platformFetch, acquireRpcSlot }) {
   }
   const context = {
     Connection: FakeConnection,
+    localRpc: require('../electron/ordered-rpc').createRouter(),
     DEFAULT_RPC_URL: 'https://default.invalid',
     getRpcLimiterStatus: () => status,
     isUsableSharedRpcUrl: (value) => Boolean(value),
@@ -261,3 +262,18 @@ for (const scenario of [
     assert.equal(telemetry.finish().totals.rpcAttempts, 0);
   });
 }
+
+test('direct marketplace requests use the two local alternates within the attempt budget', async () => {
+  const calls = [];
+  const harness = createHarness({ platformFetch: async (url) => {
+    calls.push(new URL(url).hostname);
+    return calls.length < 3 ? new Response('Bad Gateway', { status: 502 }) : Response.json({ result: null });
+  } });
+  const settings = { useRpcLimiter: false, rpcUrl: 'https://main.invalid',
+    rpcFallback1: 'https://one.invalid', rpcFallback2: 'https://two.invalid' };
+  await runLogicalCall(harness, settings, undefined, 3);
+  assert.deepEqual(calls, ['main.invalid', 'one.invalid', 'two.invalid']);
+  const limited = createHarness({ platformFetch: async () => { calls.push('attempt'); return new Response('', { status: 503 }); } });
+  await assert.rejects(runLogicalCall(limited, settings, undefined, 1), isMarketplaceRpcBudgetExhaustedError);
+  assert.equal(calls.length, 4);
+});
