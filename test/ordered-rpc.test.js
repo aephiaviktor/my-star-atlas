@@ -51,3 +51,29 @@ test('skips missing and duplicate slots, handles unhealthy JSON-RPC and stops af
   assert.equal(count, 2);
   assert.throws(() => validateEndpoint('file:///secret'));
 });
+
+test('unfamiliar transport failures and incomplete replies retry, valid empty values do not', async () => {
+  for (const value of [null, [], 0, false, '']) {
+    const router = createRouter();
+    const calls = [];
+    const result = await router.request(urls, { body: '{"id":7,"method":"custom"}' }, async (_, init, index) => {
+      calls.push(index);
+      if (index === 0) throw new Error('unrecognized transport problem');
+      return Response.json(index === 1 ? { id: 7 } : { id: 7, result: value });
+    });
+    assert.deepEqual((await result.json()).result, value);
+    assert.deepEqual(calls, [0, 1, 2]);
+  }
+});
+
+test('eligibility and provider refusals do not count as successful recovery', async () => {
+  let now = 0;
+  const router = createRouter({ now: () => now });
+  await router.request(urls, {}, async (_, init, index) => index ? success() : new Response(''));
+  now += 31000;
+  assert.equal(router.status().active, 'Fallback 1');
+  await router.request(urls, {}, async () => new Response('', { status: 429 }));
+  assert.equal(router.status().active, 'Fallback 1');
+  await router.request(urls, {}, success);
+  assert.equal(router.status().active, 'Main');
+});

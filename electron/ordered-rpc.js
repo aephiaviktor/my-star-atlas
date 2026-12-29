@@ -15,24 +15,47 @@ function validateEndpoint(value) {
 }
 
 function restricted(message) {
-  return /rate[ _-]?limit|too many requests|max usage|quota|credits?|unauthorized|forbidden|payment required|invalid api.?key|\b429\b/i.test(message);
+  return /\b(401|402|403|429)\b|rate[ _-]?limit|too many requests|max usage|quota|credits?|unauthori[sz]ed|forbidden|payment required|invalid api.?key|access denied|usage limit|budget exhausted/i.test(String(message));
 }
 
-async function failureReason(response) {
-  if (response.status === 408) return 'Request timed out';
-  if (response.status >= 500) {
-    const body = await response.clone().text();
-    return restricted(body) ? null : 'HTTP ' + response.status;
-  }
-  if (!response.ok || !response.clone) return null;
+function terminalError(error) {
+  return restricted(error?.message ?? error) || restricted(error?.code)
+    || /simulation failed|transaction rejected|preflight failure|instruction error|custom program error|blockhash not found|block height exceeded|insufficient funds|invalid param|already processed|signature verification failed/i.test(error?.message ?? error)
+    || [-32600, -32601, -32602, -32002, -32003, -32006, -32010, -32012, -32013, -32015].includes(error?.code);
+}
+
+// 'stop' propagates a refusal without reporting successful recovery.
+async function inspectRpc(response, body) {
+  if (!response) return 'Missing response';
+  if ([401, 402, 403, 429].includes(response.status)) return 'stop';
+  if (!response.ok && response.status >= 400 && response.status < 500 && ![404, 408, 410].includes(response.status)) return 'stop';
+  let request;
+  try { request = JSON.parse(body); } catch { /* opaque body */ }
   let payload;
-  try { payload = await response.clone().json(); }
-  catch { return 'Invalid RPC response'; }
-  // Never replay a batch that might already have partially succeeded.
-  if (Array.isArray(payload)) return null;
-  const error = payload?.error;
-  if (!error || restricted(error.message)) return null;
-  return [-32005, -32016, -32603, -32004].includes(error.code) ? 'RPC node unavailable' : null;
+  if (typeof response.clone !== 'function') return 'Invalid RPC response';
+  const raw = await response.clone().text();
+  try { payload = JSON.parse(raw); }
+  catch { return restricted(raw) ? 'stop' : 'Invalid RPC response'; }
+  const replies = Array.isArray(payload) ? payload : [payload];
+  if (replies.some(item => item?.error && terminalError(item.error))) return 'stop';
+  if (!response.ok) return restricted(raw) ? 'stop' : 'HTTP ' + response.status;
+  const requests = Array.isArray(request) ? request : [request];
+  if (!replies.length || Array.isArray(payload) !== Array.isArray(request) || requests.length !== replies.length) return 'Incomplete RPC response';
+  const expected = new Map(requests.map(item => [item?.id, item]));
+  for (const reply of replies) {
+    if (!reply || typeof reply !== 'object' || (reply.jsonrpc !== undefined && reply.jsonrpc !== '2.0')) return 'Malformed RPC response';
+    if (reply.error) return 'RPC node unavailable';
+    if (!Object.hasOwn(reply, 'result')) return 'Missing RPC result';
+    if (expected.has(undefined)) continue;
+    if (!expected.has(reply.id)) return 'Unmatched RPC response';
+    const method = expected.get(reply.id)?.method;
+    expected.delete(reply.id);
+    const result = reply.result;
+    if (method === 'sendTransaction' && (typeof result !== 'string' || !result.trim())) return 'Missing transaction signature';
+    if (result != null && ['getBalance', 'getMultipleAccounts', 'getAccountInfo', 'getLatestBlockhash', 'getSignatureStatuses', 'getTokenAccountBalance', 'getTokenAccountsByOwner', 'simulateTransaction'].includes(method)
+        && (typeof result !== 'object' || !Object.hasOwn(result, 'value'))) return 'Missing RPC value';
+  }
+  return 'ok';
 }
 
 function createRouter({ now = Date.now, timeoutMs = 30000 } = {}) {
@@ -63,21 +86,22 @@ function createRouter({ now = Date.now, timeoutMs = 30000 } = {}) {
       try {
         // Keep the serialized JSON-RPC body unchanged, including signed transactions.
         const response = await send(url, { ...init, signal }, index);
-        reason = await failureReason(response);
-        if (!reason) {
+        reason = await inspectRpc(response, init?.body);
+        if (reason === 'stop') return response;
+        if (reason === 'ok') {
           down.delete(url);
           select(index, failure || (lastSwitch ? 'Preferred endpoint available' : 'Initial selection'));
           return response;
         }
       } catch (error) {
-        if (init?.signal?.aborted || restricted(error.message) || error.name === 'MarketplaceRpcBudgetExhaustedError') throw error;
-        if (!timeout.aborted && !/fetch failed|failed to fetch|network|socket|connection reset|timed? ?out|ECONN|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|UND_ERR_/i.test([error.message, error.code, error.cause?.code].join(' '))) throw error;
+        if (init?.signal?.aborted || terminalError(error) || error?.name === 'MarketplaceRpcBudgetExhaustedError') throw error;
         reason = timeout.aborted ? 'Request timed out' : 'Connection failed';
       }
+      if (active === labels[index]) select(-1, reason);
       down.set(url, now() + 30000);
       failure = labels[index] + ': ' + reason;
     }
-    select(-1, failure || 'No available endpoint');
+    if (failure) select(-1, failure);
     throw new Error(failure || 'All configured RPC endpoints are temporarily unavailable.');
   }
   return { request, status, reset };

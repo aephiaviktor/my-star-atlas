@@ -1576,7 +1576,7 @@ async function refreshDirectRoute() {
     const { active, lastSwitch } = await api.getLocalRpcStatus();
     field.textContent = lastSwitch
       ? [active || 'Unavailable', lastSwitch.reason, new Date(lastSwitch.at).toLocaleString()].join(' · ')
-      : 'Direct RPC · Main';
+      : 'Direct RPC · Awaiting first successful request';
   } catch { field.textContent = 'RPC status unavailable'; }
 }
 setInterval(() => { if (!settingsOverlay.classList.contains('hidden')) void refreshDirectRoute(); }, 5000);
