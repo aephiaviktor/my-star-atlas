@@ -28,17 +28,28 @@ test('ordered failover, cooldown and recovery reuse the signed body without prob
   assert.equal(router.status().active, 'Main');
 });
 
-test('no rotation for rate, quota, authorization, simulation or local budget failures', async () => {
-  for (const response of [new Response('', { status: 429 }), new Response('', { status: 401 }),
-    new Response('max usage reached', { status: 503 }), Response.json({ error: { code: -32002, message: 'Simulation failed' } }),
-    Response.json({ error: { code: -32005, message: 'rate limit' } })]) {
-    let count = 0;
-    assert.equal(await createRouter().request(urls, {}, async () => { count++; return response; }), response);
-    assert.equal(count, 1);
+test('provider refusals try both alternates while transaction and local failures stop', async () => {
+  for (const response of [401, 402, 403, 429].map(status => new Response('', { status })).concat([
+    new Response('max usage reached', { status: 503 }),
+    Response.json({ error: { code: -32005, message: 'rate limit' } }),
+    Response.json({ error: { code: -32600, message: 'Monthly credits exhausted' } })])) {
+    const calls = [];
+    const router = createRouter();
+    await router.request(urls, {}, async (_, init, index) => {
+      calls.push(index);
+      if (!index) return response;
+      if (index === 1) throw Error('quota exceeded');
+      return success();
+    });
+    assert.deepEqual(calls, [0, 1, 2]);
+    assert.equal(router.status().active, 'Fallback 2');
   }
   let n = 0;
-  await assert.rejects(createRouter().request(urls, {}, async () => { n++; throw Error('budget exhausted'); }), /budget/);
-  assert.equal(n, 1);
+  const rejected = Response.json({ error: { code: -32002, message: 'Simulation failed' } });
+  assert.equal(await createRouter().request(urls, {}, async () => { n++; return rejected; }), rejected);
+  const local = Object.assign(Error('budget exhausted'), { name: 'MarketplaceRpcBudgetExhaustedError' });
+  await assert.rejects(createRouter().request(urls, {}, async () => { n++; throw local; }), /budget/);
+  assert.equal(n, 2);
 });
 
 test('skips missing and duplicate slots, handles unhealthy JSON-RPC and stops after all fail', async () => {
@@ -72,8 +83,9 @@ test('eligibility and provider refusals do not count as successful recovery', as
   await router.request(urls, {}, async (_, init, index) => index ? success() : new Response(''));
   now += 31000;
   assert.equal(router.status().active, 'Fallback 1');
-  await router.request(urls, {}, async () => new Response('', { status: 429 }));
+  await router.request(urls, {}, async (_, init, i) => i ? success() : new Response('', { status: 429 }));
   assert.equal(router.status().active, 'Fallback 1');
+  now += 31000;
   await router.request(urls, {}, success);
   assert.equal(router.status().active, 'Main');
 });
